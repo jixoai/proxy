@@ -29,3 +29,20 @@ index 76791c619bf72a8c5b99eb2f086e150b3cef9466..6a726ac6b1e7ed3111b1970f376f4d0d
        }
      });
      res.on("close", () => {
+@@ -748,5 +752,6 @@ function createProxyServer(options) {
+   if (tls) {
+     const h2Server = http2.createSecureServer({
++      ...(process.env.PORTLESS_HTTP2 === "0" ? { ALPNCallback: ({ protocols }) => protocols.includes("http/1.1") ? "http/1.1" : undefined } : {}),
+       cert: tls.ca ? Buffer.concat([tls.cert, tls.ca]) : tls.cert,
+       key: tls.key,
+       allowHTTP1: true,
+@@ -765,7 +770,8 @@ function createProxyServer(options) {
+-    h2Server.on("sessionError", () => {
++    h2Server.on("sessionError", (err) => {
++      onError(`[${new Date().toISOString()}] HTTP/2 session error: ${err.message || err.code || err.name} (code=${err.code || "UNKNOWN"})`);
+     });
+     h2Server.on("request", (req, res) => {
+       req.stream?.on("error", () => {
+       });
+       handleRequest(req, res);
+     });

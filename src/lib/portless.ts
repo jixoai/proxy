@@ -165,10 +165,22 @@ export async function runWithPortless(name: string, port?: number, lan = false):
     ...(lan ? ["--lan"] : []),
     "--skip-trust",
   ];
+  if (process.env.PORTLESS_HTTP2 === "0") {
+    console.log("[Portless] HTTPS transport: HTTP/1.1 (PORTLESS_HTTP2=0)");
+  }
   const proxyChild = needsSudo
     ? spawn(
         "sudo",
-        ["env", `HOME=${resolveUserHome()}`, `PORTLESS_STATE_DIR=${stateDir}`, node, ...proxyArgs],
+        [
+          "env",
+          `HOME=${resolveUserHome()}`,
+          `PORTLESS_STATE_DIR=${stateDir}`,
+          ...(process.env.PORTLESS_HTTP2 === undefined
+            ? []
+            : [`PORTLESS_HTTP2=${process.env.PORTLESS_HTTP2}`]),
+          node,
+          ...proxyArgs,
+        ],
         { stdio: "inherit" },
       )
     : spawn(node, proxyArgs, {

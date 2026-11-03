@@ -71,6 +71,22 @@ curl --cacert "$HOME/.portless/ca.pem" https://proxy.localhost/api/config
 
 应用内部依然监听端口，只是不需要在 HTTPS URL 中填写端口。显式 `--port` 会作为内部端口；HTTPS 入口使用标准 443 端口，因此不要设置非标准的 `PORTLESS_PORT`。
 
+#### 排查 HTTPS 页面 `Stalled`
+
+如果同一浏览器访问 `http://127.0.0.1:33000/control` 正常，但 HTTPS 页面一直停在 DevTools 的 `Stalled`，可先隔离 Portless 的 HTTP/2 链路。安装本项目依赖后启动：
+
+```bash
+PORTLESS_HTTP2=0 bun start --portless --lan
+```
+
+不用 LAN 时去掉 `--lan`。此模式保留 HTTPS、证书校验、域名路由和 WebSocket，但通过 TLS ALPN 只协商 HTTP/1.1；变量也会传给通过 sudo 启动的代理进程。未设置时仍使用原有 HTTP/2 行为。HTTP/2 会话错误现在会记录为 `HTTP/2 session error`，不再被静默吞掉。
+
+这是诊断/临时绕行开关，不代表已确认某次 `Stalled` 的根因。需要停止原来的 Portless 会话再启动，不能并行启动第二组实例。LAN 模式可用以下命令检查协议，HTTP/1.1 模式应输出 `1.1`；如设置了 `PORTLESS_STATE_DIR`，替换 CA 路径：
+
+```bash
+curl --cacert "$HOME/.portless/ca.pem" --http2 -sS -o /dev/null -w '%{http_version}\n' https://proxy.local/control
+```
+
 #### 排查 `Proxy error` 和实例恢复
 
 `Proxy error for <实例域名>: socket hang up` 不一定表示 Worker 崩溃：旧版 Portless 在客户端主动取消、尚未收到响应头时也打印同样错误。本项目通过 Bun 持久化补丁区分主动取消与真正的后端错误；运行 `bun install` 会自动应用。真正的错误仍返回 502，并记录时间、错误码、目标端口和耗时；空消息的双栈连接错误也会显示 `ECONNREFUSED`。可先对比 HTTPS 域名与 `http://127.0.0.1:<实例端口>`，并查看终端的 `[ProxyManager]` 异常日志。详细复现、流转发修复与验证边界见 `docs/portless-worker-recovery.md`。
