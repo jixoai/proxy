@@ -175,6 +175,9 @@ export async function runWithPortless(name: string, port?: number, lan = false):
           "env",
           `HOME=${resolveUserHome()}`,
           `PORTLESS_STATE_DIR=${stateDir}`,
+          ...(process.env.PORTLESS_LAN_IP === undefined
+            ? []
+            : [`PORTLESS_LAN_IP=${process.env.PORTLESS_LAN_IP}`]),
           ...(process.env.PORTLESS_HTTP2 === undefined
             ? []
             : [`PORTLESS_HTTP2=${process.env.PORTLESS_HTTP2}`]),
