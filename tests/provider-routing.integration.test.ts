@@ -706,6 +706,39 @@ test("Responses conversion hooks see the mapped model and client-facing API decl
   expect(JSON.parse(upstreamRequests[0]!.body).messages.length).toBeGreaterThan(0);
 });
 
+test("Gemini v1beta translation retains the source model for listed-provider validation", async () => {
+  await configure([{
+    hooks: conversionHook("gemini4droid"),
+    modelRouting: {
+      mode: "listed",
+      models: [{
+        name: "gemini-2.5-pro",
+        aliases: [],
+        apiFormats: ["anthropic-messages"],
+      }],
+    },
+  }]);
+
+  const response = await fetch(`http://127.0.0.1:${port}/group/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "gemini-2.5-pro",
+      max_tokens: 80,
+      system: "Use the project instructions.",
+      messages: [{ role: "user", content: "Hello" }],
+    }),
+  });
+
+  expect(response.status).toBe(200);
+  await response.text();
+  expect(upstreamRequests[0]!.path).toBe("/ok/v1beta/models/gemini-2.5-pro:generateContent");
+  expect(JSON.parse(upstreamRequests[0]!.body)).toMatchObject({
+    contents: [{ role: "user", parts: [{ text: "Hello" }] }],
+    systemInstruction: { parts: [{ text: "Use the project instructions." }] },
+  });
+});
+
 test("Messages conversion and count_tokens retain their existing behavior", async () => {
   await configure([
     {

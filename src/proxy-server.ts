@@ -834,10 +834,14 @@ async function main(argv: string[]) {
           continue;
         }
       }
+      // Gemini v1beta carries the model in the target URL rather than the JSON body.
       const finalModel = hasMapping
         ? mappedModel
         : hasRequestHookChanges
-          ? inspectModelRequest(hookedRequestBody, method, requestUrl.pathname, matched.rule.path).model
+          ? inspectModelRequest(hookedRequestBody, method, requestUrl.pathname, matched.rule.path)
+              .model ?? (isGeminiTarget(modelRequest.model, hookedTargetUrl)
+                ? modelRequest.model
+                : null)
           : modelRequest.model;
       const finalReason = providerIncompatibility(
         forwardRule, modelRequest, finalModel,

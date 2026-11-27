@@ -210,10 +210,26 @@ describe("request-converter", () => {
     expect(responseContent).not.toBe(continueContent);
   });
 
-  test("convertHeaders derives x-goog-api-key from Bearer token", () => {
+  test("convertHeaders preserves Bearer authorization for Gemini-compatible gateways", () => {
     const headers = convertHeaders({ authorization: "Bearer test_token" });
+    expect(headers["authorization"]).toBe("Bearer test_token");
+    expect(headers["x-goog-api-key"]).toBeUndefined();
+  });
+
+  test("convertHeaders keeps configured gateway headers and removes downstream-only headers", () => {
+    const headers = convertHeaders({
+      "x-api-key": "test_token",
+      "x-upstream-region": "us",
+      "anthropic-version": "2023-06-01",
+      "x-forwarded-host": "local.proxy",
+      cookie: "session=private",
+    });
+    expect(headers["x-api-key"]).toBe("test_token");
     expect(headers["x-goog-api-key"]).toBe("test_token");
-    expect(headers["authorization"]).toBeUndefined();
+    expect(headers["x-upstream-region"]).toBe("us");
+    expect(headers["anthropic-version"]).toBeUndefined();
+    expect(headers["x-forwarded-host"]).toBeUndefined();
+    expect(headers.cookie).toBeUndefined();
   });
 
   test("buildGeminiUrl normalizes baseUrl/model and stream flag", () => {
@@ -232,8 +248,11 @@ describe("request-converter", () => {
     );
   });
 
-  test("deriveGeminiBaseUrl keeps old origin fallback when no Gemini API version is present", () => {
+  test("deriveGeminiBaseUrl preserves custom prefixes for downstream API paths", () => {
     expect(deriveGeminiBaseUrl("https://example.com/proxy/v1/messages")).toBe(
+      "https://example.com/proxy/v1beta",
+    );
+    expect(deriveGeminiBaseUrl("https://example.com/v1/responses")).toBe(
       "https://example.com/v1beta",
     );
   });

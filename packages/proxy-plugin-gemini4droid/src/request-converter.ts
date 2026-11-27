@@ -526,6 +526,36 @@ export function convertHeaders(
   options?: { apiKey?: string; model?: string }
 ): Record<string, string> {
   const newHeaders: Record<string, string> = {};
+  const downstreamOnlyHeaders = new Set([
+    "accept",
+    "accept-encoding",
+    "anthropic-beta",
+    "anthropic-version",
+    "connection",
+    "content-length",
+    "content-type",
+    "cookie",
+    "host",
+    "keep-alive",
+    "origin",
+    "referer",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "transfer-encoding",
+    "user-agent",
+  ]);
+
+  for (const [name, value] of Object.entries(headers)) {
+    const normalizedName = name.toLowerCase();
+    if (downstreamOnlyHeaders.has(normalizedName)) continue;
+    if (normalizedName.startsWith("x-stainless-")) continue;
+    if (normalizedName.startsWith("-x-jixo-proxy-")) continue;
+    if (normalizedName.startsWith("x-forwarded-") || normalizedName.startsWith("x-portless-")) {
+      continue;
+    }
+    newHeaders[normalizedName] = value;
+  }
 
   // === 必需的 headers ===
   newHeaders["content-type"] = "application/json";
@@ -546,29 +576,13 @@ export function convertHeaders(
   // Gemini CLI 用户标识 (模仿 Gemini CLI 的行为)
   newHeaders["x-gemini-api-privileged-user-id"] = "13271059-2002-40d2-9379-c006f33f367f";
 
-  // === API Key 处理 ===
-  // 优先级: options.apiKey > x-goog-api-key > x-api-key > authorization header
+  // Keep Bearer authorization intact for compatible Gemini gateways.
   if (options?.apiKey) {
     newHeaders["x-goog-api-key"] = options.apiKey;
   } else if (headers["x-goog-api-key"]) {
-    // 保留原始的 x-goog-api-key
     newHeaders["x-goog-api-key"] = headers["x-goog-api-key"];
   } else if (headers["x-api-key"]) {
-    // Anthropic 格式转换为 Gemini 格式
     newHeaders["x-goog-api-key"] = headers["x-api-key"];
-  } else if (headers["authorization"]) {
-    // 提取 Bearer token 作为 API key
-    const authHeader = headers["authorization"];
-    if (authHeader.startsWith("Bearer ")) {
-      newHeaders["x-goog-api-key"] = authHeader.slice(7);
-    } else {
-      newHeaders["authorization"] = authHeader;
-    }
-  }
-
-  // === 复制 host header (如果存在) ===
-  if (headers["host"]) {
-    newHeaders["host"] = headers["host"];
   }
 
   // === 注意：以下 Anthropic 特定的 headers 不需要复制 ===
@@ -608,7 +622,14 @@ export function deriveGeminiBaseUrl(targetUrl: string): string | undefined {
       return url.href.replace(/\/+$/, "");
     }
 
-    url.pathname = "/v1beta";
+    const downstreamVersionIndex = segments.findIndex((segment, index) =>
+      segment.toLowerCase() === "v1" &&
+      ["messages", "responses", "chat"].includes(segments[index + 1]?.toLowerCase() ?? ""),
+    );
+    const prefix = downstreamVersionIndex >= 0
+      ? segments.slice(0, downstreamVersionIndex)
+      : segments;
+    url.pathname = `/${[...prefix, "v1beta"].filter(Boolean).join("/")}`;
     return url.href.replace(/\/+$/, "");
   } catch {
     return undefined;
@@ -659,10 +680,20 @@ export function convertRequest(params: {
     return {};
   }
 
-  // 检测是否为 Droid 请求
+  // Keep the legacy helper scoped to Droid callers.
   if (!isDroidRequest(requestBody)) {
     return {};
   }
+
+  return convertAnthropicRequest({ headers, requestBody, upstreamBaseUrl });
+}
+
+export function convertAnthropicRequest(params: {
+  headers: Record<string, string>;
+  requestBody: AnthropicRequestBody;
+  upstreamBaseUrl?: string;
+}): RequestConversionResult {
+  const { headers, requestBody, upstreamBaseUrl } = params;
 
   // 转换请求体
   const geminiBody = convertRequestBody(requestBody);

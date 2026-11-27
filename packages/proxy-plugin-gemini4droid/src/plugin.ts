@@ -1,274 +1,497 @@
 /**
- * Gemini4Droid 插件
- *
- * 将 Droid 的 Anthropic 格式请求转换为 Gemini API 格式，
- * 并将 Gemini 响应转换回 Anthropic 格式。
- *
- * 架构：
- * droid (Anthropic provider) → proxy → gemini4droid → 上游 Gemini 服务
+ * Bridges Anthropic Messages and OpenAI Responses requests to Gemini v1beta.
+ * Droid-specific Messages requests retain the existing compatibility path.
  */
 
 import { z } from "zod";
+import { MessagesToGeminiConverter, ResponsesToGeminiConverter } from "@zenmux/rosetta-ai";
 import type {
+  PluginLogger,
   ProxyPlugin,
   RequestHookParams,
-  RequestHookResult,
+  RequestMeta,
   ResponseHookParams,
-  ResponseHookResult,
-  PluginLogger,
 } from "@jixo/proxy-plugin";
 import {
-  normalizeHeaders,
   createLogger,
+  isEventStreamContentType,
+  isJsonContentType,
+  normalizeHeaders,
   readStreamToBuffer,
+  safeParseJson,
   streamFromBuffer,
 } from "@jixo/proxy-plugin";
 import {
+  buildGeminiUrl,
+  convertHeaders,
   convertRequest,
   deriveGeminiBaseUrl,
-  isDroidRequest,
   extractCwd,
+  isDroidRequest,
 } from "./request-converter";
-import { rewriteResponse } from "./response-converter";
+import {
+  convertErrorResponse,
+  isGeminiError,
+  isGeminiResponse,
+  looksLikeSSE,
+  rewriteResponse as rewriteDroidResponse,
+} from "./response-converter";
 import type { AnthropicRequestBody } from "./types";
 
-/**
- * 检测是否为 websearch 请求 (web_search_20250305 工具)
- */
-function isWebSearchRequest(body: AnthropicRequestBody): boolean {
-  if (!Array.isArray(body.tools)) return false;
-  return body.tools.some(
-    (t) => "type" in t && t.type === "web_search_20250305"
-  );
-}
-
-/**
- * 从请求中提取搜索 query
- */
-function extractSearchQuery(body: AnthropicRequestBody): string | null {
-  const messages = body.messages || [];
-  const lastMsg = messages[messages.length - 1];
-  if (!lastMsg || lastMsg.role !== "user") return null;
-  
-  let content = "";
-  if (typeof lastMsg.content === "string") {
-    content = lastMsg.content;
-  } else if (Array.isArray(lastMsg.content) && lastMsg.content.length > 0) {
-    const firstBlock = lastMsg.content[0] as { text?: string };
-    content = firstBlock?.text || "";
-  }
-  
-  // 提取 "Search the web for: {query}" 中的 query
-  const match = content.match(/Search the web for:\s*(.+?)(?:\n|$)/i);
-  return match && match[1] ? match[1].trim() : content;
-}
-
-/** 插件存储 schema */
 const GeminiStoreSchema = z.object({
-  /** 请求已被插件转换 */
   activated: z.literal(true),
-  /** 原始请求的 model */
+  protocol: z.enum(["messages", "responses"]),
+  stream: z.boolean(),
+  isDroid: z.boolean(),
   model: z.string(),
-  /** 请求体字节长度 */
-  requestBodyLength: z.number().int().nonnegative(),
-  /** 当前工作目录，用于修复相对路径 */
   cwd: z.string().nullable(),
-  /** 是否为 websearch 请求 */
   isWebSearch: z.boolean().optional(),
-  /** websearch 查询 */
   searchQuery: z.string().nullable().optional(),
 });
 
 type GeminiStore = z.infer<typeof GeminiStoreSchema>;
+type DownstreamProtocol = GeminiStore["protocol"];
+type AnyRecord = Record<string, unknown>;
+type GenerateContentParameters = {
+  model: string;
+  contents: unknown[];
+  config?: AnyRecord;
+};
 
 export interface GeminiPluginOptions {
-  /** 是否启用调试日志 */
   debug?: boolean;
-  /** 日志目录（可选） */
   logDir?: string;
-  /**
-   * 上游 Gemini API 基础 URL
-   * 例如: https://generativelanguage.googleapis.com/v1beta
-   */
   upstreamBaseUrl?: string;
 }
 
-/**
- * 创建 Gemini4Droid 插件
- *
- * @example
- * ```ts
- * import { createGeminiPlugin } from "@jixo/proxy-plugin-gemini4droid";
- * import { definePlugin } from "@jixo/proxy-plugin";
- *
- * definePlugin(createGeminiPlugin({
- *   debug: true,
- *   upstreamBaseUrl: "https://your-gemini-endpoint.com/v1"
- * }));
- * ```
- */
-export function createGeminiPlugin(
-  options: GeminiPluginOptions = {}
-): ProxyPlugin<GeminiStore> {
-  const { debug, logDir, upstreamBaseUrl } = options;
+function isRecord(value: unknown): value is AnyRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
-  const logger: PluginLogger = createLogger({
-    name: "gemini4droid",
-    debug,
-    logDir,
-  });
+function detectDownstreamProtocol(payload: unknown): DownstreamProtocol | null {
+  if (!isRecord(payload) || typeof payload.model !== "string" || !payload.model.trim()) {
+    return null;
+  }
+  if (Array.isArray(payload.messages)) return "messages";
+  if (Object.hasOwn(payload, "input")) return "responses";
+  return null;
+}
+
+function isUnsupportedResponsesRequest(payload: AnyRecord): boolean {
+  return (
+    typeof payload.previous_response_id === "string" && payload.previous_response_id.length > 0
+  );
+}
+
+function responseError(statusCode: number, message: string, code: string | null = null) {
+  const type =
+    statusCode === 401
+      ? "authentication_error"
+      : statusCode === 403
+        ? "permission_error"
+        : statusCode === 429
+          ? "rate_limit_error"
+          : statusCode >= 500
+            ? "server_error"
+            : "invalid_request_error";
+  return {
+    error: {
+      message,
+      type,
+      code,
+      param: null,
+    },
+  };
+}
+
+function parseGeminiSse(body: Buffer): AnyRecord[] {
+  const chunks: AnyRecord[] = [];
+  let dataLines: string[] = [];
+
+  const flush = () => {
+    if (dataLines.length === 0) return;
+    const data = dataLines.join("\n").trim();
+    dataLines = [];
+    if (!data || data === "[DONE]") return;
+    const parsed = safeParseJson<unknown>(data);
+    if (isRecord(parsed)) chunks.push(parsed);
+  };
+
+  for (const line of body.toString("utf8").split(/\r?\n/)) {
+    if (line === "") {
+      flush();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).replace(/^ /, ""));
+    }
+  }
+  flush();
+  return chunks;
+}
+
+function mergeGeminiChunks(chunks: AnyRecord[]): AnyRecord | null {
+  let merged: AnyRecord | null = null;
+
+  for (const chunk of chunks) {
+    if (isGeminiError(chunk)) return null;
+    if (!merged) {
+      merged = structuredClone(chunk);
+      continue;
+    }
+
+    const candidate = Array.isArray(chunk.candidates) ? chunk.candidates[0] : undefined;
+    const mergedCandidate = Array.isArray(merged.candidates) ? merged.candidates[0] : undefined;
+    if (isRecord(candidate)) {
+      if (!isRecord(mergedCandidate)) {
+        merged.candidates = [structuredClone(candidate)];
+      } else {
+        const candidateContent = isRecord(candidate.content) ? candidate.content : {};
+        const mergedContent = isRecord(mergedCandidate.content) ? mergedCandidate.content : {};
+        const candidateParts = Array.isArray(candidateContent.parts) ? candidateContent.parts : [];
+        const mergedParts = Array.isArray(mergedContent.parts) ? mergedContent.parts : [];
+        mergedCandidate.content = {
+          ...mergedContent,
+          role: mergedContent.role ?? candidateContent.role ?? "model",
+          parts: [...mergedParts, ...candidateParts],
+        };
+        for (const key of ["finishReason", "safetyRatings", "groundingMetadata"] as const) {
+          if (candidate[key] !== undefined) mergedCandidate[key] = candidate[key];
+        }
+      }
+    }
+    if (isRecord(chunk.usageMetadata)) {
+      merged.usageMetadata = {
+        ...(isRecord(merged.usageMetadata) ? merged.usageMetadata : {}),
+        ...chunk.usageMetadata,
+      };
+    }
+    for (const key of ["promptFeedback", "responseId", "modelVersion"] as const) {
+      if (chunk[key] !== undefined) merged[key] = chunk[key];
+    }
+  }
+  return merged;
+}
+
+async function* toAsyncIterable<T>(values: Iterable<T>): AsyncGenerator<T> {
+  for (const value of values) yield value;
+}
+
+function normalizeGeminiRequest(parameters: GenerateContentParameters): AnyRecord {
+  const body: AnyRecord = { contents: parameters.contents };
+  const generationConfig: AnyRecord = {};
+  const rootConfigKeys = new Set([
+    "systemInstruction",
+    "tools",
+    "toolConfig",
+    "safetySettings",
+    "cachedContent",
+    "labels",
+    "serviceTier",
+  ]);
+
+  for (const [key, value] of Object.entries(parameters.config ?? {})) {
+    if (value === undefined || value === null) continue;
+    if (rootConfigKeys.has(key)) {
+      body[key] = value;
+    } else if (key !== "httpOptions" && key !== "abortSignal") {
+      generationConfig[key] = value;
+    }
+  }
+
+  if (Object.keys(generationConfig).length > 0) {
+    body.generationConfig = generationConfig;
+  }
+  return body;
+}
+
+function formatSseEvent(event: unknown): string {
+  if (!isRecord(event) || typeof event.type !== "string") return "";
+  return "event:" + event.type + "\ndata:" + JSON.stringify(event) + "\n\n";
+}
+
+async function formatSseEvents(events: AsyncIterable<unknown>): Promise<Buffer> {
+  const output: string[] = [];
+  for await (const event of events) {
+    const formatted = formatSseEvent(event);
+    if (formatted) output.push(formatted);
+  }
+  return Buffer.from(output.join(""), "utf8");
+}
+
+function isWebSearchRequest(body: AnthropicRequestBody): boolean {
+  return (
+    Array.isArray(body.tools) &&
+    body.tools.some((tool) => "type" in tool && tool.type === "web_search_20250305")
+  );
+}
+
+function extractSearchQuery(body: AnthropicRequestBody): string | null {
+  const lastMessage = body.messages.at(-1);
+  if (!lastMessage || lastMessage.role !== "user") return null;
+  const content =
+    typeof lastMessage.content === "string"
+      ? lastMessage.content
+      : lastMessage.content
+          .filter((block) => block.type === "text")
+          .map((block) => block.text)
+          .join("\n");
+  const match = content.match(/Search the web for:\s*(.+?)(?:\n|$)/i);
+  return match?.[1]?.trim() || content || null;
+}
+
+function createProtocolConverter(protocol: DownstreamProtocol) {
+  return protocol === "responses"
+    ? new ResponsesToGeminiConverter()
+    : new MessagesToGeminiConverter();
+}
+
+async function convertGenericResponse(
+  protocol: DownstreamProtocol,
+  chunks: AnyRecord[],
+  stream: boolean,
+): Promise<{ body: Buffer; contentType: string } | null> {
+  if (chunks.some((chunk) => isGeminiError(chunk))) return null;
+
+  const converter = createProtocolConverter(protocol);
+  if (stream) {
+    const inputChunks =
+      chunks.length > 0
+        ? chunks
+        : [{ candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP" }] }];
+    const events =
+      protocol === "responses"
+        ? (converter as ResponsesToGeminiConverter).convertStream(
+            toAsyncIterable(inputChunks as never[]),
+          )
+        : (converter as MessagesToGeminiConverter).convertStream(
+            toAsyncIterable(inputChunks as never[]),
+          );
+    return {
+      body: await formatSseEvents(events),
+      contentType: "text/event-stream; charset=utf-8",
+    };
+  }
+
+  const response = mergeGeminiChunks(chunks) ?? { candidates: [] };
+  const converted =
+    protocol === "responses"
+      ? (converter as ResponsesToGeminiConverter).convertResponse(response as never)
+      : (converter as MessagesToGeminiConverter).convertResponse(response as never);
+  return {
+    body: Buffer.from(JSON.stringify(converted), "utf8"),
+    contentType: "application/json; charset=utf-8",
+  };
+}
+
+export function createGeminiPlugin(options: GeminiPluginOptions = {}): ProxyPlugin<GeminiStore> {
+  const { debug, logDir, upstreamBaseUrl } = options;
+  const logger: PluginLogger = createLogger({ name: "gemini4droid", debug, logDir });
 
   return {
     name: "gemini4droid",
     storeSchema: GeminiStoreSchema,
 
+    shouldProcessRequest(meta: RequestMeta) {
+      const headers = normalizeHeaders(meta.headers);
+      if (meta.method !== "POST" || !isJsonContentType(headers?.["content-type"])) {
+        return false;
+      }
+      const pathname = meta.url ? new URL(meta.url).pathname : "";
+      return /\/v1\/(?:messages|responses)\/?$/.test(pathname);
+    },
+
     async onRequest(params: RequestHookParams<GeminiStore>) {
       const headers = normalizeHeaders(params.meta.headers) ?? {};
       const bodyBuffer = await readStreamToBuffer(params.body);
-      const bodyText = bodyBuffer.toString("utf-8");
+      const payload = safeParseJson<unknown>(bodyBuffer.toString("utf8"));
+      const protocol = detectDownstreamProtocol(payload);
+      if (!protocol || !isRecord(payload)) return null;
 
-      logger.debug(`Processing request: ${params.meta.method} ${params.meta.url}`);
-
-      // 尝试解析请求体
-      let requestBody: AnthropicRequestBody;
-      try {
-        requestBody = JSON.parse(bodyText) as AnthropicRequestBody;
-      } catch {
-        logger.debug("Failed to parse request body as JSON, passing through");
-        return null;
+      if (protocol === "responses" && isUnsupportedResponsesRequest(payload)) {
+        return {
+          respondWith: {
+            statusCode: 400,
+            headers: { "content-type": "application/json; charset=utf-8" },
+            body: Buffer.from(
+              JSON.stringify(
+                responseError(
+                  400,
+                  "previous_response_id is not supported by the Gemini v1beta bridge",
+                  "unsupported_parameter",
+                ),
+              ),
+              "utf8",
+            ),
+          },
+        };
       }
 
-      // 检测是否为 Droid 请求
-      if (!isDroidRequest(requestBody)) {
-        logger.debug("Not a Droid request, passing through");
-        return null;
+      const messagesBody =
+        protocol === "messages" ? (payload as unknown as AnthropicRequestBody) : null;
+      const droidRequest = messagesBody !== null && isDroidRequest(messagesBody);
+      const effectiveBaseUrl =
+        upstreamBaseUrl ?? (params.meta.url ? deriveGeminiBaseUrl(params.meta.url) : undefined);
+      let model = typeof payload.model === "string" ? payload.model : "gemini-2.5-pro";
+      const stream = payload.stream === true;
+      let geminiRequestBody: string;
+      let geminiHeaders: Record<string, string>;
+      let geminiUrl: string | undefined;
+
+      if (droidRequest && messagesBody) {
+        const result = convertRequest({
+          headers,
+          body: bodyBuffer.toString("utf8"),
+          upstreamBaseUrl: effectiveBaseUrl,
+        });
+        if (!result.body) return null;
+        geminiRequestBody = result.body;
+        geminiHeaders = result.headers ?? convertHeaders(headers, { model });
+        geminiUrl = result.url;
+        model = messagesBody.model || model;
+      } else {
+        const converted = createProtocolConverter(protocol).convertRequest(payload as never);
+        const normalized = normalizeGeminiRequest(converted as GenerateContentParameters);
+        model = converted.model || model;
+        geminiRequestBody = JSON.stringify(normalized);
+        geminiHeaders = convertHeaders(headers, { model });
+        if (effectiveBaseUrl) {
+          geminiUrl = buildGeminiUrl(effectiveBaseUrl, model, stream);
+        }
       }
 
-      // 确定上游 base URL
-      let effectiveBaseUrl = upstreamBaseUrl;
-      if (!effectiveBaseUrl && params.meta.url) {
-        effectiveBaseUrl = deriveGeminiBaseUrl(params.meta.url);
-      }
+      const cwd = droidRequest && messagesBody ? extractCwd(messagesBody) : null;
+      const isWebSearch = droidRequest && messagesBody && isWebSearchRequest(messagesBody);
+      const storeData: GeminiStore = {
+        activated: true,
+        protocol,
+        stream,
+        isDroid: droidRequest,
+        model,
+        cwd,
+        isWebSearch,
+        searchQuery: isWebSearch && messagesBody ? extractSearchQuery(messagesBody) : null,
+      };
+      const finalHeaders = params.store
+        ? params.store.set(storeData, geminiHeaders)
+        : geminiHeaders;
+      const meta: { headers?: Record<string, string | string[]>; url?: string } = {
+        headers: finalHeaders,
+      };
+      if (geminiUrl) meta.url = geminiUrl;
 
-      // 转换请求
-      const result = convertRequest({
-        headers,
-        body: bodyText,
-        upstreamBaseUrl: effectiveBaseUrl,
-      });
-
-      if (!result.body) {
-        logger.debug("Request conversion returned empty, passing through");
-        return null;
-      }
-
-      logger.debug("Request converted successfully (Anthropic → Gemini)");
-
-      // 记录转换详情
       if (debug) {
         logger.logToFile("request-convert", {
-          original: {
-            method: params.meta.method,
-            url: params.meta.url,
-            headers,
-            bodyPreview: bodyText.substring(0, 500),
-          },
-          converted: {
-            url: result.url,
-            headers: result.headers,
-            bodyPreview: result.body?.substring(0, 500),
-          },
+          protocol,
+          stream,
+          model,
+          targetUrl: geminiUrl,
+          requestBytes: bodyBuffer.length,
+          upstreamBytes: Buffer.byteLength(geminiRequestBody),
         });
       }
 
-      // 提取 cwd 用于修复相对路径
-      const cwd = extractCwd(requestBody);
-      if (cwd) {
-        logger.debug(`Extracted cwd: ${cwd}`);
-      }
-
-      // 更新 API key（从转换后的 headers 获取）
-      // 使用 store 标记请求已被转换
-      const requestBodyLength = result.body
-        ? Buffer.byteLength(result.body, "utf-8")
-        : bodyBuffer.length;
-
-      // 检测是否为 websearch 请求
-      const isWebSearch = isWebSearchRequest(requestBody);
-      const searchQuery = isWebSearch ? extractSearchQuery(requestBody) : null;
-
-      const storeData: GeminiStore = {
-        activated: true,
-        model: requestBody.model || "gemini-2.5-pro",
-        requestBodyLength,
-        cwd,
-        isWebSearch,
-        searchQuery,
-      };
-
-      const finalHeaders = params.store
-        ? params.store.set(storeData, result.headers ?? headers)
-        : result.headers;
-
-      const meta: { headers?: Record<string, string | string[]>; url?: string } = {};
-      if (finalHeaders) meta.headers = finalHeaders;
-      if (result.url) meta.url = result.url;
-
       return {
-        meta: Object.keys(meta).length > 0 ? meta : undefined,
-        body: result.body ? streamFromBuffer(Buffer.from(result.body, "utf-8")) : undefined,
+        meta,
+        body: streamFromBuffer(Buffer.from(geminiRequestBody, "utf8")),
       };
     },
 
-    async onResponse(params: ResponseHookParams<GeminiStore>): Promise<ResponseHookResult | null> {
-      // 检查请求是否被插件处理过
+    async onResponse(params: ResponseHookParams<GeminiStore>) {
       const storeData = params.store?.get();
-      if (!storeData?.activated) {
-        logger.debug("Request was not processed by Gemini plugin, skipping response conversion");
-        return null;
-      }
+      if (!storeData?.activated) return null;
 
-      logger.debug(`Processing response: ${params.meta.statusCode}`);
-
-      const bodyBuffer = await readStreamToBuffer(params.body);
-
-      const result = rewriteResponse({
-        meta: params.meta,
-        body: bodyBuffer,
-        model: storeData.model,
-        cwd: storeData.cwd,
-        isWebSearch: storeData.isWebSearch,
-        searchQuery: storeData.searchQuery,
-      });
-
-      if (!result.converted) {
-        logger.debug("Response not converted");
-        return null;
-      }
-
-      logger.debug("Response converted successfully (Gemini → Anthropic)");
-
-      // 记录转换详情
-      if (debug) {
-        logger.logToFile("response-convert", {
-          original: {
-            statusCode: params.meta.statusCode,
-            bodyPreview: bodyBuffer.toString("utf-8").substring(0, 500),
-          },
-          converted: {
-            statusCode: result.statusCode,
-            bodyPreview: result.body?.toString("utf-8").substring(0, 500),
-          },
+      const body = await readStreamToBuffer(params.body);
+      if (storeData.isDroid) {
+        const result = rewriteDroidResponse({
+          meta: params.meta,
+          body,
+          model: storeData.model,
+          cwd: storeData.cwd,
+          isWebSearch: storeData.isWebSearch,
+          searchQuery: storeData.searchQuery,
         });
+        if (!result.converted) return null;
+        return {
+          meta: { statusCode: result.statusCode, headers: result.headers },
+          body: result.body ? streamFromBuffer(result.body) : undefined,
+        };
       }
+
+      const statusCode = params.meta.statusCode ?? 200;
+      const contentType = normalizeHeaders(params.meta.headers)?.["content-type"] ?? "";
+      const isSse = isEventStreamContentType(contentType) || looksLikeSSE(body.toString("utf8"));
+      let chunks: AnyRecord[];
+
+      if (isSse) {
+        chunks = parseGeminiSse(body);
+      } else {
+        const parsed = safeParseJson<unknown>(body.toString("utf8"));
+        if (isGeminiError(parsed)) {
+          const convertedError =
+            storeData.protocol === "responses"
+              ? responseError(statusCode, parsed.error.message, parsed.error.status)
+              : convertErrorResponse(parsed);
+          return {
+            meta: {
+              statusCode,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            },
+            body: streamFromBuffer(Buffer.from(JSON.stringify(convertedError), "utf8")),
+          };
+        }
+        if (!isGeminiResponse(parsed)) return null;
+        chunks = [parsed];
+      }
+
+      const upstreamError = chunks.find((chunk) => isGeminiError(chunk));
+      if (upstreamError && isGeminiError(upstreamError)) {
+        const convertedError =
+          storeData.protocol === "responses"
+            ? responseError(statusCode, upstreamError.error.message, upstreamError.error.status)
+            : convertErrorResponse(upstreamError);
+        if (!storeData.stream) {
+          return {
+            meta: {
+              statusCode,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            },
+            body: streamFromBuffer(Buffer.from(JSON.stringify(convertedError), "utf8")),
+          };
+        }
+        const errorEvent =
+          storeData.protocol === "responses"
+            ? {
+                type: "error",
+                message: convertedError.error.message,
+                code: convertedError.error.code,
+                param: "param" in convertedError.error ? convertedError.error.param : null,
+              }
+            : convertedError;
+        return {
+          meta: {
+            statusCode,
+            headers: { "content-type": "text/event-stream; charset=utf-8" },
+          },
+          body: streamFromBuffer(Buffer.from(formatSseEvent(errorEvent), "utf8")),
+        };
+      }
+
+      const converted = await convertGenericResponse(storeData.protocol, chunks, storeData.stream);
+      if (!converted) return null;
 
       return {
         meta: {
-          statusCode: result.statusCode,
-          headers: result.headers,
+          statusCode: statusCode >= 400 ? statusCode : 200,
+          headers: {
+            "content-type": converted.contentType,
+            ...(storeData.stream ? { "cache-control": "no-cache" } : {}),
+          },
         },
-        body: result.body ? streamFromBuffer(result.body) : undefined,
+        body: streamFromBuffer(converted.body),
       };
     },
   };
+}
+
+export function createPlugin(options: GeminiPluginOptions = {}): ProxyPlugin {
+  return createGeminiPlugin(options);
 }

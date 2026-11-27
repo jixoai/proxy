@@ -21,6 +21,7 @@ export {
   isDroidRequest,
   extractSystemText,
   convertRequest,
+  convertAnthropicRequest,
   convertRequestBody,
   convertHeaders,
   deriveGeminiBaseUrl,
