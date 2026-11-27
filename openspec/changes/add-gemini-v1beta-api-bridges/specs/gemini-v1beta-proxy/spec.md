@@ -24,6 +24,11 @@ The Gemini hook MUST translate Anthropic Messages and OpenAI Responses requests 
 - **WHEN** a configured Gemini forward receives a valid OpenAI Responses JSON request with streaming enabled
 - **THEN** the hook sends Gemini `streamGenerateContent` and returns Responses API SSE events
 
+#### Scenario: Reasoning effort conversion
+
+- **WHEN** a Messages request includes `output_config.effort` or a Responses request includes `reasoning.effort`
+- **THEN** the hook maps the requested effort to Gemini `generationConfig.thinkingConfig` in the v1beta request
+
 #### Scenario: Tool call round trip
 
 - **WHEN** a downstream request declares function tools and Gemini returns one or more function calls

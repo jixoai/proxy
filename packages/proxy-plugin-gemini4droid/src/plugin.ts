@@ -58,6 +58,14 @@ type GenerateContentParameters = {
   config?: AnyRecord;
 };
 
+// Keep Messages effort aligned with ResponsesToGeminiConverter's budget mapping.
+const MESSAGES_EFFORT_THINKING_BUDGET: Record<string, number> = {
+  low: 2048,
+  medium: 5120,
+  high: 10240,
+  xhigh: 20480,
+};
+
 export interface GeminiPluginOptions {
   debug?: boolean;
   logDir?: string;
@@ -201,6 +209,36 @@ function normalizeGeminiRequest(parameters: GenerateContentParameters): AnyRecor
     body.generationConfig = generationConfig;
   }
   return body;
+}
+
+function applyMessagesEffort(geminiRequestBody: string, payload: AnyRecord): string {
+  const outputConfig = isRecord(payload.output_config) ? payload.output_config : null;
+  const effort = outputConfig?.effort;
+  if (typeof effort !== "string") return geminiRequestBody;
+  if (!Object.hasOwn(MESSAGES_EFFORT_THINKING_BUDGET, effort)) return geminiRequestBody;
+
+  const thinkingBudget = MESSAGES_EFFORT_THINKING_BUDGET[effort];
+
+  const geminiBody = safeParseJson<unknown>(geminiRequestBody);
+  if (!isRecord(geminiBody)) return geminiRequestBody;
+
+  const generationConfig = isRecord(geminiBody.generationConfig)
+    ? geminiBody.generationConfig
+    : {};
+  const thinkingConfig = isRecord(generationConfig.thinkingConfig)
+    ? generationConfig.thinkingConfig
+    : {};
+
+  geminiBody.generationConfig = {
+    ...generationConfig,
+    thinkingConfig: {
+      ...thinkingConfig,
+      includeThoughts: true,
+      thinkingBudget,
+    },
+  };
+
+  return JSON.stringify(geminiBody);
 }
 
 function formatSseEvent(event: unknown): string {
@@ -356,6 +394,10 @@ export function createGeminiPlugin(options: GeminiPluginOptions = {}): ProxyPlug
         if (effectiveBaseUrl) {
           geminiUrl = buildGeminiUrl(effectiveBaseUrl, model, stream);
         }
+      }
+
+      if (protocol === "messages") {
+        geminiRequestBody = applyMessagesEffort(geminiRequestBody, payload);
       }
 
       const cwd = droidRequest && messagesBody ? extractCwd(messagesBody) : null;

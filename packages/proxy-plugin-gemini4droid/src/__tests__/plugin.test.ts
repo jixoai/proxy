@@ -108,6 +108,10 @@ describe("Gemini Messages and Responses bridge", () => {
     expect(geminiBody.contents).toEqual([{ role: "user", parts: [{ text: "Hi" }] }]);
     expect(geminiBody.systemInstruction.parts[0].text).toContain(opener);
     expect(geminiBody.generationConfig.maxOutputTokens).toBe(123);
+    expect(geminiBody.generationConfig.thinkingConfig).toMatchObject({
+      includeThoughts: true,
+      thinkingBudget: 10240,
+    });
     expect(geminiBody.tools[0].functionDeclarations[0].name).toBe("lookup");
 
     const rewritten = rewriteGeminiInstructions(Buffer.from(JSON.stringify(geminiBody)));
@@ -154,6 +158,39 @@ describe("Gemini Messages and Responses bridge", () => {
     expect(store.get()).toMatchObject({ protocol: "messages", stream: false, isDroid: false });
   });
 
+  test("maps Anthropic Messages effort to Gemini thinking budgets", async () => {
+    const budgets = [
+      ["low", 2048],
+      ["medium", 5120],
+      ["high", 10240],
+      ["xhigh", 20480],
+    ] as const;
+
+    for (const [effort, thinkingBudget] of budgets) {
+      const { result } = await invokeRequest(
+        {
+          model: "gemini-4-neon",
+          messages: [{ role: "user", content: "Hi" }],
+          max_tokens: 32,
+          thinking: { type: "adaptive" },
+          output_config: { effort },
+        },
+        "https://apikey.casa/v1/messages",
+      );
+
+      expect(result).not.toBeNull();
+      if (!result || "respondWith" in result || ("modified" in result && result.modified === false)) {
+        throw new Error("Expected converted request");
+      }
+
+      const geminiBody = await readResultBody(result);
+      expect(geminiBody.generationConfig.thinkingConfig).toMatchObject({
+        includeThoughts: true,
+        thinkingBudget,
+      });
+    }
+  });
+
   test("keeps the existing Droid request converter selected for Droid messages", async () => {
     const { result, store } = await invokeRequest(
       {
@@ -171,6 +208,30 @@ describe("Gemini Messages and Responses bridge", () => {
     }
     expect((await readResultBody(result)).contents[0].parts[0].text).toBe("Read the project.");
     expect(store.get()).toMatchObject({ protocol: "messages", isDroid: true });
+  });
+
+  test("applies Messages effort when the Droid-specific converter is selected", async () => {
+    const { result } = await invokeRequest(
+      {
+        model: "gemini-4-neon",
+        system: "You are Droid, an AI software engineering agent built by Factory.",
+        messages: [{ role: "user", content: "Hi" }],
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high" },
+      },
+      "https://apikey.casa/v1/messages",
+    );
+
+    expect(result).not.toBeNull();
+    if (!result || "respondWith" in result || ("modified" in result && result.modified === false)) {
+      throw new Error("Expected converted request");
+    }
+
+    const geminiBody = await readResultBody(result);
+    expect(geminiBody.generationConfig.thinkingConfig).toMatchObject({
+      includeThoughts: true,
+      thinkingBudget: 10240,
+    });
   });
 
   test("converts Gemini JSON with text and function calls back to Responses JSON", async () => {
