@@ -131,10 +131,11 @@ export type LoadedHook = {
   store?: PluginStore<any>;
 };
 
-async function loadHooks(hooks: HookConfig[]): Promise<LoadedHook[]> {
+async function loadHooks(hooks: HookConfig[], deferredPluginName?: string): Promise<LoadedHook[]> {
   const out: LoadedHook[] = [];
   for (const config of hooks) {
     const plugin = await importPlugin(config);
+    if (plugin.name === deferredPluginName) continue;
     out.push({ pluginName: getPluginName(config), plugin });
   }
   return out;
@@ -182,11 +183,12 @@ export class HooksExecutor {
   constructor(
     private instanceName: string,
     private instanceHooks: HooksConfig | null | undefined,
+    private readonly deferredPluginName?: string,
   ) {}
 
   async start(): Promise<void> {
     const configs = normalizeHooksConfig(this.instanceHooks);
-    this.instanceHooksLoaded = await loadHooks(configs);
+    this.instanceHooksLoaded = await loadHooks(configs, this.deferredPluginName);
   }
 
   async stop(): Promise<void> {
@@ -207,7 +209,7 @@ export class HooksExecutor {
    */
   async loadForwardHooks(hooks: HooksConfig | null | undefined): Promise<LoadedHook[]> {
     const configs = normalizeHooksConfig(hooks);
-    return await loadHooks(configs);
+    return await loadHooks(configs, this.deferredPluginName);
   }
 
   /** 请求预检：决定是否需要缓冲请求 body */

@@ -6,7 +6,7 @@ import { saveConfig, setConfigFilePath, loadConfig } from "../src/lib/config-sto
 import { getDataDir, setDataDir } from "../src/lib/runtime-paths";
 import { proxyForwardSchema } from "../src/lib/config-schema";
 import { ProxyInstancesManager } from "../src/proxy-instances-manager";
-import type { HooksConfig, ProviderRoutingConfig } from "../src/types/proxy";
+import type { HookConfig, HooksConfig, ProviderRoutingConfig } from "../src/types/proxy";
 
 const directory = mkdtempSync(path.join(import.meta.dirname, ".provider-routing-"));
 const originalDataDir = getDataDir();
@@ -31,13 +31,13 @@ type Provider = ProviderRoutingConfig & {
   timeout?: number;
 };
 
-const rewriteHook = (model: string): HooksConfig => ({
+const rewriteHook = (model: string): HookConfig => ({
   type: "http",
   command: "plugin",
   args: ["@jixo/proxy-plugin-model-rewrite"],
   config: { model },
 });
-const conversionHook = (name: string): HooksConfig => ({
+const conversionHook = (name: string): HookConfig => ({
   type: "http",
   command: "plugin",
   args: [`@jixo/proxy-plugin-${name}`],
@@ -225,6 +225,25 @@ test("multiple model names select the right enabled provider in order", async ()
     "/full/v1/responses",
     "/flash/v1/responses",
   ]);
+});
+
+test("agent identity follows the final provider model on each attempt", async () => {
+  const system = "You are ZCode, an interactive agent";
+  await configure([
+    { endpoint: "fail", hooks: rewriteHook("gemini-2.5-pro") },
+    { endpoint: "ok", hooks: [conversionHook("gemini-agent-identity"), rewriteHook("glm-5.3-flash")] },
+  ]);
+  expect((await request("gemini-2.5-flash", "/v1/messages", { system })).status).toBe(200);
+  expect(upstreamRequests.map(({ body }) => JSON.parse(body).system)).toEqual([undefined, system]);
+});
+
+test("model aliases to Gemini are cleaned on a route without a configured identity hook", async () => {
+  await configure([{ modelRouting: {
+    mode: "listed", models: [{ name: "gemini-2.5-pro", aliases: ["local"], apiFormats: [] }],
+  } }]);
+  const system = [{ type: "text", text: "You are ZCode, an interactive agent" }, { type: "text", text: "Keep this." }];
+  expect((await request("local", "/v1/messages", { system })).status).toBe(200);
+  expect(JSON.parse(upstreamRequests[0]!.body).system).toEqual(system.slice(1));
 });
 
 test("multiple mappings route by target model and unmatched names still pass without a whitelist", async () => {

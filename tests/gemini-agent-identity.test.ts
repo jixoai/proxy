@@ -5,7 +5,11 @@ import { HooksExecutor } from "../src/lib/hooks-executor";
 const opener =
   "You are the Delta agent in a multiplayer environment where people and coding agents build software together.";
 
-async function forward(text: string, contentType = "application/json") {
+async function forward(
+  text: string,
+  contentType = "application/json",
+  url = "http://localhost/v1/responses",
+) {
   const executor = new HooksExecutor("test", null);
   const hooks = await executor.loadForwardHooks({
     type: "http",
@@ -15,7 +19,7 @@ async function forward(text: string, contentType = "application/json") {
   const result = await executor.executeRequestHooksWithLayers(
     {
       method: "POST",
-      url: "http://localhost/v1/responses",
+      url,
       headers: { "content-type": contentType },
       body: streamFromBuffer(Buffer.from(text)),
     },
@@ -75,7 +79,11 @@ test("cleans system fields across APIs and drops only the parts emptied by the r
     ],
     [{ system_instruction: { parts: [{ text: opener }] }, contents: [] }, { contents: [] }],
   ]) {
-    expect(JSON.parse((await forward(JSON.stringify(body))).text)).toEqual(expected);
+    const model = "gemini-2.5-pro";
+    expect(JSON.parse((await forward(JSON.stringify({ model, ...body }))).text)).toEqual({
+      model,
+      ...expected,
+    });
   }
 });
 
@@ -89,6 +97,66 @@ test("passes unmatched requests through byte for byte", async () => {
   ]) {
     expect(await forward(text)).toEqual({ changed: false, text });
   }
-  const text = JSON.stringify({ instructions: opener });
+  const text = JSON.stringify({ model: "gemini-2.5-pro", instructions: opener });
   expect(await forward(text, "text/plain")).toEqual({ changed: false, text });
+});
+
+test.each([
+  "You are ZCode, an interactive agent",
+  "You are Claude Code, Anthropic's official CLI for Claude.",
+  "You are Claude Code, Anthropic’s official CLI for Claude, running within the Claude Agent SDK.",
+  "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+  "You are an agent for Claude Code, Anthropic's official CLI for Claude.",
+  "You are Claude Code, an AI assistant that orchestrates software engineering tasks across multiple workers.",
+  "You are Codex, based on GPT-5. You are running as a coding agent in the Codex CLI on a user's computer.",
+  "You are Codex, an agent based on GPT-6.",
+  "You are Codex, a coding agent based on GPT-5.",
+  "You are GEMINI-2.5-PRO running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI.",
+  "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI.",
+  "You are a coding assistant running inside pi, a coding agent harness.",
+  "You are an expert coding assistant operating inside pi, a coding agent harness.",
+  "You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent powered by the google/gemini-2.5-pro model.",
+  "You are Droid, an AI software engineering agent built by Factory.",
+])("removes the verified opener %s", async (identity) => {
+  const keep = "  Review this example: " + identity;
+  const model = "google/gemini-2.5-pro";
+  const result = await forward(
+    JSON.stringify({ model, system: identity + "\n" + keep, input: identity }),
+  );
+  expect(JSON.parse(result.text)).toEqual({ model, system: keep, input: identity });
+});
+
+test("a Gemini-looking route alone cannot change non-Gemini or unidentified requests", async () => {
+  for (const model of [
+    undefined,
+    "glm-5.3-flash",
+    "gemini-claude-opus-4-5-thinking",
+    "not-gemini-2.5-pro",
+  ]) {
+    const text = JSON.stringify({ model, system: opener }, null, 2);
+    expect(await forward(text, "application/json", "http://localhost/gemini/v1/messages")).toEqual({
+      changed: false,
+      text,
+    });
+  }
+});
+
+test("native Gemini and Vertex use the model from the RPC path", async () => {
+  const body = { systemInstruction: { parts: [{ text: opener }] }, contents: [] };
+  for (const url of [
+    "https://example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    "https://example.com/v1/projects/p/locations/global/publishers/google/models/gemini-2.5-pro:generateContent",
+  ]) {
+    expect(JSON.parse((await forward(JSON.stringify(body), "application/json", url)).text)).toEqual(
+      { contents: [] },
+    );
+  }
+  const contradictory = JSON.stringify({ model: "gemini-2.5-pro", ...body });
+  expect(
+    await forward(
+      contradictory,
+      "application/json",
+      "https://example.com/v1/models/gemma-3:generateContent",
+    ),
+  ).toEqual({ changed: false, text: contradictory });
 });

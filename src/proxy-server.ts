@@ -18,7 +18,8 @@ import { initDatabase } from "./lib/db";
 import { bufferToDataUrl } from "./lib/data-url";
 import { handleWebSocketProxy } from "./lib/websocket-proxy";
 import { HooksExecutor, stopAllHooks, type PrecheckSummary, type LoadedHook } from "./lib/hooks-executor";
-import { streamFromBuffer, readStreamToBuffer, teeStream, isPluginStoreHeader } from "@jixo/proxy-plugin";
+import { streamFromBuffer, readStreamToBuffer, teeStream, isJsonContentType, isPluginStoreHeader } from "@jixo/proxy-plugin";
+import geminiIdentity, { isGeminiTarget, rewriteGeminiInstructions } from "@jixo/proxy-plugin-gemini-agent-identity";
 import { nodeReadableToWebStream, pipeWebStreamToNodeResponse } from "./lib/node-stream-adapter";
 import type { HooksConfig, HookLayer, ProviderRoutingConfig } from "./types/proxy";
 import { getProviderRoutingConfig } from "./lib/provider-routing-config";
@@ -216,7 +217,7 @@ async function main(argv: string[]) {
 
       // 初始化 hooks 执行器
       if (instanceHooks || forwards.some((f) => f.hooks)) {
-        hooksExecutor = new HooksExecutor(INSTANCE_NAME, instanceHooks);
+        hooksExecutor = new HooksExecutor(INSTANCE_NAME, instanceHooks, geminiIdentity.name);
         hooksExecutor.start().catch((err) => {
           console.error("[Hooks] Failed to start hooks executor:", err);
         });
@@ -266,7 +267,7 @@ async function main(argv: string[]) {
 
     // 启动新的 hooks executor
     if (instanceHooks || forwards.some((f) => f.hooks)) {
-      hooksExecutor = new HooksExecutor(INSTANCE_NAME, instanceHooks);
+      hooksExecutor = new HooksExecutor(INSTANCE_NAME, instanceHooks, geminiIdentity.name);
       await hooksExecutor.start();
     }
 
@@ -849,6 +850,21 @@ async function main(argv: string[]) {
         hasRequestHookChanges = true;
         requestHookLayers ??= [];
         requestHookLayers.push({ pluginName: "provider-model-mapping", modified: true });
+      }
+
+      // Only the final upstream target identifies the model after aliases and format-conversion hooks.
+      if (
+        hookedMethod === "POST" &&
+        isGeminiTarget(finalModel, hookedTargetUrl) &&
+        isJsonContentType(String(hookedForwardHeaders["content-type"] ?? ""))
+      ) {
+        const cleaned = rewriteGeminiInstructions(hookedRequestBody);
+        if (cleaned) {
+          hookedRequestBody = cleaned;
+          hasRequestHookChanges = true;
+          requestHookLayers ??= [];
+          requestHookLayers.push({ pluginName: geminiIdentity.name, modified: true });
+        }
       }
 
       const hookedRequestBodyDataUrl =
