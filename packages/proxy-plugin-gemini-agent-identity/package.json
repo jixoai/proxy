@@ -1,0 +1,9 @@
+{
+  "name": "@jixo/proxy-plugin-gemini-agent-identity",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@jixo/proxy-plugin": "workspace:*"
+  }
+}

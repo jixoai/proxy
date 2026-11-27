@@ -155,6 +155,13 @@
         "typescript": "^5.0.0",
       },
     },
+    "packages/proxy-plugin-gemini-agent-identity": {
+      "name": "@jixo/proxy-plugin-gemini-agent-identity",
+      "version": "0.1.0",
+      "dependencies": {
+        "@jixo/proxy-plugin": "workspace:*",
+      },
+    },
     "packages/proxy-plugin-gemini4droid": {
       "name": "@jixo/proxy-plugin-gemini4droid",
       "version": "0.1.0",
@@ -325,6 +332,8 @@
     "@jixo/proxy-plugin-codex": ["@jixo/proxy-plugin-codex@workspace:packages/proxy-plugin-codex"],
 
     "@jixo/proxy-plugin-codex-wasm": ["@jixo/proxy-plugin-codex-wasm@workspace:packages/proxy-plugin-codex-wasm"],
+
+    "@jixo/proxy-plugin-gemini-agent-identity": ["@jixo/proxy-plugin-gemini-agent-identity@workspace:packages/proxy-plugin-gemini-agent-identity"],
 
     "@jixo/proxy-plugin-gemini4droid": ["@jixo/proxy-plugin-gemini4droid@workspace:packages/proxy-plugin-gemini4droid"],
 
